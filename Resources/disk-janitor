@@ -59,6 +59,7 @@ def run_cmd(cmd: list[str], *, cwd: Path | None = None, timeout: int | None = No
             cmd,
             cwd=str(cwd) if cwd else None,
             env=env,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=timeout,
@@ -281,7 +282,9 @@ def prune_safe_caches(dry_run: bool) -> dict[str, object]:
     # Note: Do NOT run `pnpm store prune` automatically on macOS APFS.
     # pnpm uses APFS clonefile (nlink=1), so `pnpm store prune` treats cloned
     # packages as unreferenced and deletes the entire warm store, forcing full re-downloads.
-    code, out = run_cmd(["uv", "cache", "prune"])
+    # Pass --force so long-running `uvx` / `uv run` processes (e.g. MCP servers) holding
+    # ~/.cache/uv/.lock cannot stall cleanup indefinitely; prune still keeps reachable entries.
+    code, out = run_cmd(["uv", "cache", "prune", "--force"])
     results["uv_cache_prune"] = code
 
     code, out = run_cmd(["brew", "cleanup", "--prune=30"])
@@ -296,6 +299,15 @@ def prune_safe_caches(dry_run: bool) -> dict[str, object]:
         results["docker_builder_prune"] = b_code
     else:
         results["docker_builder_prune"] = "skipped (daemon unavailable)"
+
+    # Colima: trim the sparse VM disk so space freed inside Docker returns to macOS APFS.
+    if (HOME / ".colima").is_dir():
+        colima_code, _ = run_cmd(["colima", "status"], timeout=4)
+        if colima_code == 0:
+            trim_code, _ = run_cmd(["colima", "ssh", "--", "sudo", "-n", "fstrim", "-a"])
+            results["colima_fstrim"] = trim_code
+        else:
+            results["colima_fstrim"] = "skipped (vm unavailable)"
 
     return results
 

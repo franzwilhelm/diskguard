@@ -25,7 +25,7 @@ Bare ting som lages på nytt av seg selv:
 - Sletter midlertidige Playwright- og Puppeteer-profiler eldre enn ett døgn.
 - Sletter gamle Codex-versjoner, men beholder den du bruker.
 - Begrenser Spotify-cachen til 1 GB når Spotify er avsluttet.
-- Kjører `uv cache prune`, `brew cleanup` og `docker builder prune` (beholder 4 GB).
+- Kjører `uv cache prune --force`, `brew cleanup` og `docker builder prune` (beholder 4 GB), samt `fstrim` i Colima-VM-en hvis den kjører.
 
 **Varsler** når ledig plass er under 10 GiB.
 
