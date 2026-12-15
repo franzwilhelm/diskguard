@@ -21,7 +21,6 @@ STATUS_FILE = SUPPORT_DIR / "janitor-status.json"
 LOCK_FILE = SUPPORT_DIR / "janitor.lock"
 # Your own cleanup steps: every executable file here runs with the mode as its only argument.
 HOOKS_DIR = HOME / ".config" / "diskguard" / "hooks"
-HOOK_TIMEOUT_SEC = 180
 SPOTIFY_PREFS = HOME / "Library" / "Application Support" / "Spotify" / "prefs"
 SPOTIFY_CACHE_DATA = HOME / "Library" / "Caches" / "com.spotify.client" / "Data"
 CLAUDE_PROJECTS = HOME / ".claude" / "projects"
@@ -51,7 +50,7 @@ def disk_stats() -> dict[str, float]:
     }
 
 
-def run_cmd(cmd: list[str], *, cwd: Path | None = None, timeout: int = 60) -> tuple[int, str]:
+def run_cmd(cmd: list[str], *, cwd: Path | None = None, timeout: int | None = None) -> tuple[int, str]:
     env = os.environ.copy()
     extra_paths = ["/opt/homebrew/bin", "/usr/local/bin", str(HOME / ".local" / "bin"), str(HOME / "Library" / "pnpm")]
     env["PATH"] = ":".join(extra_paths + [env.get("PATH", "")])
@@ -269,7 +268,7 @@ def run_hooks(mode: str, dry_run: bool) -> dict[str, object]:
     for hook in sorted(HOOKS_DIR.iterdir()):
         if not hook.is_file() or not os.access(hook, os.X_OK):
             continue
-        code, _ = run_cmd([str(hook), mode], cwd=HOME, timeout=HOOK_TIMEOUT_SEC)
+        code, _ = run_cmd([str(hook), mode], cwd=HOME)
         results[hook.name] = code
     return results
 
@@ -282,10 +281,10 @@ def prune_safe_caches(dry_run: bool) -> dict[str, object]:
     # Note: Do NOT run `pnpm store prune` automatically on macOS APFS.
     # pnpm uses APFS clonefile (nlink=1), so `pnpm store prune` treats cloned
     # packages as unreferenced and deletes the entire warm store, forcing full re-downloads.
-    code, out = run_cmd(["uv", "cache", "prune"], timeout=60)
+    code, out = run_cmd(["uv", "cache", "prune"])
     results["uv_cache_prune"] = code
 
-    code, out = run_cmd(["brew", "cleanup", "--prune=30"], timeout=60)
+    code, out = run_cmd(["brew", "cleanup", "--prune=30"])
     results["brew_cleanup"] = code
 
     # Docker: fast ping first so a stopped/wedged daemon never stalls
@@ -293,7 +292,6 @@ def prune_safe_caches(dry_run: bool) -> dict[str, object]:
     if ping_code == 0:
         b_code, _ = run_cmd(
             ["docker", "builder", "prune", "-f", "--keep-storage=4GB"],
-            timeout=30,
         )
         results["docker_builder_prune"] = b_code
     else:
