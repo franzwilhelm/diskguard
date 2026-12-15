@@ -1,0 +1,411 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import argparse
+import fcntl
+import gzip
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+HOME = Path.home()
+SUPPORT_DIR = Path(os.environ.get("DG_SUPPORT_DIR", HOME / "Library" / "Application Support" / "DiskGuard"))
+LOG_DIR = Path(os.environ.get("DG_LOG_DIR", HOME / "Library" / "Logs" / "DiskGuard"))
+LOG_FILE = LOG_DIR / "janitor.log"
+STATUS_FILE = SUPPORT_DIR / "janitor-status.json"
+LOCK_FILE = SUPPORT_DIR / "janitor.lock"
+# Your own cleanup steps: every executable file here runs with the mode as its only argument.
+HOOKS_DIR = HOME / ".config" / "diskguard" / "hooks"
+HOOK_TIMEOUT_SEC = 180
+SPOTIFY_PREFS = HOME / "Library" / "Application Support" / "Spotify" / "prefs"
+SPOTIFY_CACHE_DATA = HOME / "Library" / "Caches" / "com.spotify.client" / "Data"
+CLAUDE_PROJECTS = HOME / ".claude" / "projects"
+CODEX_SESSIONS = HOME / ".codex" / "sessions"
+CODEX_PACKAGES = HOME / ".codex" / "packages"
+CODEX_RUNTIMES = HOME / ".cache" / "codex-runtimes"
+
+GZIP_AGE_DAYS = 30
+PLAYWRIGHT_AGE_HOURS = 24
+SPOTIFY_CAP_MB = 1024
+SPOTIFY_TRIM_THRESHOLD_BYTES = 1_800_000_000
+SPOTIFY_TRIM_FILE_AGE_DAYS = 14
+MAX_LOG_BYTES = 1_000_000
+
+
+def disk_stats() -> dict[str, float]:
+    st = os.statvfs("/System/Volumes/Data" if os.path.isdir("/System/Volumes/Data") else "/")
+    total = st.f_blocks * st.f_frsize
+    avail = st.f_bavail * st.f_frsize
+    used = total - (st.f_bfree * st.f_frsize)
+    gib = 1024 ** 3
+    return {
+        "total_gib": round(total / gib, 2),
+        "avail_gib": round(avail / gib, 2),
+        "used_gib": round(used / gib, 2),
+        "used_pct": round((used / total) * 100, 1) if total else 0.0,
+    }
+
+
+def run_cmd(cmd: list[str], *, cwd: Path | None = None, timeout: int = 60) -> tuple[int, str]:
+    env = os.environ.copy()
+    extra_paths = ["/opt/homebrew/bin", "/usr/local/bin", str(HOME / ".local" / "bin"), str(HOME / "Library" / "pnpm")]
+    env["PATH"] = ":".join(extra_paths + [env.get("PATH", "")])
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(cwd) if cwd else None,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        out = (proc.stdout + "\n" + proc.stderr).strip()
+        return proc.returncode, out
+    except FileNotFoundError:
+        return 127, f"command not found: {cmd[0]}"
+    except subprocess.TimeoutExpired:
+        return 124, f"timeout after {timeout}s: {' '.join(cmd)}"
+    except Exception as exc:
+        return 1, str(exc)
+
+
+def process_running(name: str) -> bool:
+    code, _ = run_cmd(["pgrep", "-x", name], timeout=5)
+    return code == 0
+
+
+def dir_size_bytes(path: Path) -> int:
+    total = 0
+    if not path.exists():
+        return 0
+    for root, _, files in os.walk(path):
+        for fn in files:
+            try:
+                st = os.lstat(os.path.join(root, fn))
+                total += st.st_blocks * 512
+            except OSError:
+                pass
+    return total
+
+
+def format_mb(num_bytes: int) -> str:
+    if num_bytes >= 1024 ** 3:
+        return f"{num_bytes / (1024 ** 3):.2f} GiB"
+    return f"{num_bytes / (1024 ** 2):.0f} MiB"
+
+
+def gzip_old_transcripts(dry_run: bool) -> dict[str, object]:
+    cutoff = time.time() - (GZIP_AGE_DAYS * 86400)
+    compressed = 0
+    saved_bytes = 0
+    errors = 0
+    for base in (CLAUDE_PROJECTS, CODEX_SESSIONS):
+        if not base.exists():
+            continue
+        for root, _, files in os.walk(base):
+            for fn in files:
+                if not fn.endswith(".jsonl"):
+                    continue
+                src = Path(root) / fn
+                try:
+                    st = src.lstat()
+                    if not src.is_file() or src.is_symlink() or st.st_mtime > cutoff:
+                        continue
+                    dst = src.with_name(src.name + ".gz")
+                    if dst.exists():
+                        continue
+                    orig_size = st.st_size
+                    if dry_run:
+                        compressed += 1
+                        saved_bytes += int(orig_size * 0.85)
+                        continue
+                    tmp = src.with_name(src.name + ".gz.tmp")
+                    with src.open("rb") as f_in, gzip.open(tmp, "wb", compresslevel=6) as f_out:
+                        shutil.copyfileobj(f_in, f_out, length=1024 * 1024)
+                    os.utime(tmp, (st.st_atime, st.st_mtime))
+                    new_size = tmp.stat().st_size
+                    tmp.replace(dst)
+                    src.unlink()
+                    compressed += 1
+                    saved_bytes += max(0, orig_size - new_size)
+                except OSError:
+                    errors += 1
+    return {
+        "files": compressed,
+        "saved_mb": round(saved_bytes / (1024 ** 2), 1),
+        "errors": errors,
+    }
+
+
+def clean_playwright_temp(dry_run: bool) -> dict[str, object]:
+    code, out = run_cmd(["getconf", "DARWIN_USER_TEMP_DIR"], timeout=5)
+    if code != 0 or not out:
+        return {"removed": 0, "saved_mb": 0.0}
+    tmp_dir = Path(out.strip())
+    if not tmp_dir.is_dir():
+        return {"removed": 0, "saved_mb": 0.0}
+    cutoff = time.time() - (PLAYWRIGHT_AGE_HOURS * 3600)
+    prefixes = ("playwright_chromiumdev_profile-", "puppeteer_dev_chrome_profile-")
+    removed = 0
+    saved_bytes = 0
+    for entry in tmp_dir.iterdir():
+        if not entry.name.startswith(prefixes):
+            continue
+        try:
+            st = entry.lstat()
+            if st.st_mtime > cutoff:
+                continue
+            size = dir_size_bytes(entry) if entry.is_dir() else st.st_size
+            if not dry_run:
+                if entry.is_dir():
+                    shutil.rmtree(entry, ignore_errors=True)
+                else:
+                    entry.unlink(missing_ok=True)
+            removed += 1
+            saved_bytes += size
+        except OSError:
+            pass
+    return {"removed": removed, "saved_mb": round(saved_bytes / (1024 ** 2), 1)}
+
+
+def clean_old_codex_versions(dry_run: bool) -> dict[str, object]:
+    removed = []
+    saved_bytes = 0
+    if CODEX_PACKAGES.is_dir():
+        for pkg in CODEX_PACKAGES.iterdir():
+            releases_dir = pkg / "releases"
+            current_link = pkg / "current"
+            if not releases_dir.is_dir():
+                continue
+            keep: set[Path] = set()
+            if current_link.exists():
+                try:
+                    keep.add(current_link.resolve())
+                except OSError:
+                    pass
+            entries = sorted(releases_dir.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True)
+            if entries:
+                keep.add(entries[0].resolve())
+            for entry in entries:
+                try:
+                    if entry.resolve() in keep:
+                        continue
+                    size = dir_size_bytes(entry)
+                    if not dry_run:
+                        shutil.rmtree(entry, ignore_errors=True)
+                    removed.append(entry.name)
+                    saved_bytes += size
+                except OSError:
+                    pass
+    if CODEX_RUNTIMES.is_dir():
+        cutoff = time.time() - (7 * 86400)
+        for entry in CODEX_RUNTIMES.iterdir():
+            if not entry.name.startswith("codex-runtime-install-"):
+                continue
+            try:
+                if entry.stat().st_mtime > cutoff:
+                    continue
+                size = dir_size_bytes(entry)
+                if not dry_run:
+                    shutil.rmtree(entry, ignore_errors=True)
+                removed.append(entry.name)
+                saved_bytes += size
+            except OSError:
+                pass
+    return {"removed": removed, "saved_mb": round(saved_bytes / (1024 ** 2), 1)}
+
+
+def manage_spotify_cache(dry_run: bool) -> dict[str, object]:
+    prefs_updated = False
+    trimmed_bytes = 0
+    running = process_running("Spotify")
+    if SPOTIFY_PREFS.is_file() and not running:
+        try:
+            content = SPOTIFY_PREFS.read_text(encoding="utf-8", errors="ignore")
+            target_line = f"storage.size={SPOTIFY_CAP_MB}"
+            lines = content.splitlines()
+            if any(line.startswith("storage.size=") for line in lines):
+                new_lines = [target_line if line.startswith("storage.size=") else line for line in lines]
+            else:
+                new_lines = lines + [target_line]
+            new_content = "\n".join(new_lines) + "\n"
+            if new_content != content:
+                if not dry_run:
+                    SPOTIFY_PREFS.write_text(new_content, encoding="utf-8")
+                prefs_updated = True
+        except OSError:
+            pass
+    if SPOTIFY_CACHE_DATA.is_dir() and not running:
+        current_size = dir_size_bytes(SPOTIFY_CACHE_DATA)
+        if current_size > SPOTIFY_TRIM_THRESHOLD_BYTES:
+            cutoff = time.time() - (SPOTIFY_TRIM_FILE_AGE_DAYS * 86400)
+            for root, _, files in os.walk(SPOTIFY_CACHE_DATA):
+                for fn in files:
+                    fp = Path(root) / fn
+                    try:
+                        st = fp.lstat()
+                        if st.st_mtime < cutoff:
+                            if not dry_run:
+                                fp.unlink(missing_ok=True)
+                            trimmed_bytes += st.st_blocks * 512
+                    except OSError:
+                        pass
+    return {
+        "spotify_running": running,
+        "prefs_updated": prefs_updated,
+        "trimmed_mb": round(trimmed_bytes / (1024 ** 2), 1),
+    }
+
+
+def run_hooks(mode: str, dry_run: bool) -> dict[str, object]:
+    results: dict[str, object] = {}
+    if dry_run or not HOOKS_DIR.is_dir():
+        return results
+    for hook in sorted(HOOKS_DIR.iterdir()):
+        if not hook.is_file() or not os.access(hook, os.X_OK):
+            continue
+        code, _ = run_cmd([str(hook), mode], cwd=HOME, timeout=HOOK_TIMEOUT_SEC)
+        results[hook.name] = code
+    return results
+
+
+def prune_safe_caches(dry_run: bool) -> dict[str, object]:
+    results: dict[str, object] = {}
+    if dry_run:
+        return {"dry_run": True}
+
+    # Note: Do NOT run `pnpm store prune` automatically on macOS APFS.
+    # pnpm uses APFS clonefile (nlink=1), so `pnpm store prune` treats cloned
+    # packages as unreferenced and deletes the entire warm store, forcing full re-downloads.
+    code, out = run_cmd(["uv", "cache", "prune"], timeout=60)
+    results["uv_cache_prune"] = code
+
+    code, out = run_cmd(["brew", "cleanup", "--prune=30"], timeout=60)
+    results["brew_cleanup"] = code
+
+    # Docker: fast ping first so a stopped/wedged daemon never stalls
+    ping_code, _ = run_cmd(["docker", "info", "--format", "{{.ServerVersion}}"], timeout=4)
+    if ping_code == 0:
+        b_code, _ = run_cmd(
+            ["docker", "builder", "prune", "-f", "--keep-storage=4GB"],
+            timeout=30,
+        )
+        results["docker_builder_prune"] = b_code
+    else:
+        results["docker_builder_prune"] = "skipped (daemon unavailable)"
+
+    return results
+
+
+def quick_breakdown() -> list[dict[str, object]]:
+    """Fast breakdown for the menu bar dropdown (avoids walking millions of node_modules files)."""
+    items: list[dict[str, object]] = []
+
+    docker_raw = HOME / "Library/Containers/com.docker.docker/Data/vms/0/data/Docker.raw"
+    if docker_raw.exists():
+        try:
+            b = docker_raw.stat().st_blocks * 512
+            items.append({"label": "Docker Desktop (Docker.raw)", "gib": round(b / (1024 ** 3), 1)})
+        except OSError:
+            pass
+
+    colima_disk = HOME / ".colima/_lima/_disks/colima/datadisk"
+    if colima_disk.exists():
+        try:
+            b = colima_disk.stat().st_blocks * 512
+            items.append({"label": "Colima VM (Docker)", "gib": round(b / (1024 ** 3), 1)})
+        except OSError:
+            pass
+
+    claude_b = dir_size_bytes(CLAUDE_PROJECTS)
+    items.append({"label": "Claude transkripter", "gib": round(claude_b / (1024 ** 3), 1)})
+
+    spotify_b = dir_size_bytes(HOME / "Library/Caches/com.spotify.client")
+    if spotify_b > 100 * 1024 * 1024:
+        items.append({"label": "Spotify cache", "gib": round(spotify_b / (1024 ** 3), 1)})
+
+    uv_b = dir_size_bytes(HOME / ".cache/uv")
+    if uv_b > 100 * 1024 * 1024:
+        items.append({"label": "uv cache", "gib": round(uv_b / (1024 ** 3), 1)})
+
+    items.sort(key=lambda x: float(x["gib"]), reverse=True)
+    return items[:5]
+
+
+def append_log(line: str) -> None:
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    if LOG_FILE.exists() and LOG_FILE.stat().st_size > MAX_LOG_BYTES:
+        old = LOG_FILE.with_suffix(".log.1")
+        LOG_FILE.replace(old)
+    with LOG_FILE.open("a", encoding="utf-8") as f:
+        f.write(line + "\n")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Safe non-destructive macOS disk janitor")
+    parser.add_argument("--dry-run", action="store_true", help="Inspect without deleting")
+    parser.add_argument("--mode", choices=("daily", "threshold", "manual"), default="manual")
+    parser.add_argument("--status-only", action="store_true", help="Print JSON status + breakdown only")
+    args = parser.parse_args()
+
+    if args.status_only:
+        payload = {
+            "disk": disk_stats(),
+            "breakdown": quick_breakdown(),
+            "last_run": json.loads(STATUS_FILE.read_text()) if STATUS_FILE.is_file() else None,
+        }
+        print(json.dumps(payload, ensure_ascii=False))
+        return 0
+
+    SUPPORT_DIR.mkdir(parents=True, exist_ok=True)
+    with LOCK_FILE.open("w") as lock_fh:
+        try:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("disk-janitor already running", file=sys.stderr)
+            return 0
+
+        before = disk_stats()
+        actions = {
+            "transcripts_gzip": gzip_old_transcripts(args.dry_run),
+            "playwright_temp": clean_playwright_temp(args.dry_run),
+            "codex_old_versions": clean_old_codex_versions(args.dry_run),
+            "spotify": manage_spotify_cache(args.dry_run),
+            "caches": prune_safe_caches(args.dry_run),
+            "hooks": run_hooks(args.mode, args.dry_run),
+        }
+        after = disk_stats()
+        freed_gib = round(after["avail_gib"] - before["avail_gib"], 2)
+        now_iso = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S")
+
+        summary = {
+            "timestamp": now_iso,
+            "mode": args.mode,
+            "dry_run": args.dry_run,
+            "before": before,
+            "after": after,
+            "freed_gib": freed_gib,
+            "actions": actions,
+        }
+
+        if not args.dry_run:
+            STATUS_FILE.write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
+            sign = "+" if freed_gib >= 0 else ""
+            append_log(
+                f"[{now_iso}] mode={args.mode} avail={before['avail_gib']:.2f}->{after['avail_gib']:.2f}GiB "
+                f"({sign}{freed_gib:.2f}GiB) gzip={actions['transcripts_gzip']['files']} "
+                f"pw_tmp={actions['playwright_temp']['removed']} "
+                f"hooks={len(actions['hooks'])}"
+            )
+
+        print(json.dumps(summary, indent=2, ensure_ascii=False))
+        return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDisplayName</key>
+	<string>DiskGuard</string>
+	<key>CFBundleExecutable</key>
+	<string>DiskGuard</string>
+	<key>CFBundleIdentifier</key>
+	<string>no.franzvonderlippe.DiskGuard</string>
+	<key>CFBundleName</key>
+	<string>DiskGuard</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>1.0.0</string>
+	<key>CFBundleVersion</key>
+	<string>1</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>14.0</string>
+	<key>LSUIElement</key>
+	<true/>
+	<key>NSPrincipalClass</key>
+	<string>NSApplication</string>
+	<key>SUEnableAutomaticChecks</key>
+	<true/>
+	<key>SUFeedURL</key>
+	<string>https://github.com/franzwilhelm/diskguard/releases/latest/download/appcast.xml</string>
+	<key>SUPublicEDKey</key>
+	<string>Y81jzdYz+Z4bJJKaxL4lTl6OSUkI57JIIydFwgxdHCQ=</string>
+	<key>SUScheduledCheckInterval</key>
+	<integer>86400</integer>
+</dict>
+</plist>
